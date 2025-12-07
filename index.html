@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Analizador de Espectro VST - Final</title>
+    <style>
+        /* --- ESTILOS VISUALES (Cyberpunk / VST) --- */
+        body {
+            background-color: #121212;
+            color: #e0e0e0;
+            font-family: 'Segoe UI', Roboto, Helvetica, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            overflow: hidden;
+        }
+
+        h2 { 
+            margin-bottom: 5px; 
+            font-weight: 300; 
+            letter-spacing: 2px; 
+            color: #00ffcc; 
+            text-shadow: 0 0 10px rgba(0, 255, 204, 0.3);
+        }
+        
+        .analyzer-wrapper {
+            position: relative;
+            box-shadow: 0 0 40px rgba(0, 255, 204, 0.05);
+            border: 1px solid #333;
+            background: #000;
+            border-radius: 4px;
+        }
+
+        canvas { display: block; }
+
+        /* Controles */
+        #controls { margin-top: 25px; }
+
+        button {
+            padding: 15px 40px;
+            font-size: 14px;
+            font-weight: bold;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            background-color: transparent;
+            border: 1px solid #00ffcc;
+            color: #00ffcc;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+
+        button:hover { 
+            background-color: rgba(0, 255, 204, 0.1); 
+            box-shadow: 0 0 20px rgba(0, 255, 204, 0.4); 
+            transform: scale(1.02);
+        }
+
+        /* Texto de estado y errores */
+        #status {
+            margin-top: 15px;
+            font-family: monospace;
+            font-size: 14px;
+            color: #888;
+            background: #1a1a1a;
+            padding: 5px 10px;
+            border-radius: 4px;
+            text-align: center;
+            max-width: 80%;
+        }
+
+        .error-msg { color: #ff5555 !important; border: 1px solid #ff5555; }
+        .success-msg { color: #00ffcc !important; }
+    </style>
+</head>
+<body>
+
+    <h2>Analizador de Espectro <span style="font-size: 0.5em; opacity: 0.7;">// Alfredo Tepanecatl</span></h2>
+    
+    <div class="analyzer-wrapper">
+        <canvas id="spectrum" width="900" height="450"></canvas>
+    </div>
+
+    <div id="controls">
+        <button id="startBtn">ACTIVAR</button>
+    </div>
+    
+    <div id="status">Sistema listo. Esperando interacción...</div>
+
+    <script>
+        // --- CONFIGURACIÓN E INICIALIZACIÓN ---
+        const canvas = document.getElementById('spectrum');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('startBtn');
+        const statusText = document.getElementById('status');
+
+        let audioContext, analyser, dataArray, source;
+        const WIDTH = canvas.width;
+        const HEIGHT = canvas.height;
+
+        // Frecuencias para la cuadrícula (Grid)
+        const gridFrequencies = [30, 60, 100, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+        // --- VERIFICACIÓN INICIAL DE SEGURIDAD ---
+        // Comprobar si se está ejecutando desde archivo local (file://) lo cual bloquea el micro
+        if (window.location.protocol === 'file:') {
+            statusText.innerHTML = "⚠️ ERROR: Estás abriendo el archivo directamente.<br>Debes usar <b>'Open with Live Server'</b> en VS Code.";
+            statusText.className = "error-msg";
+            startBtn.disabled = true;
+            startBtn.style.borderColor = "#555";
+            startBtn.style.color = "#555";
+        }
+
+        startBtn.addEventListener('click', async () => {
+            // Reiniciar estado visual
+            statusText.className = "";
+            statusText.innerText = "Iniciando motor de audio...";
+
+            try {
+                // 1. Crear Contexto de Audio
+                const AudioContext = window.AudioContext || window.webkitAudioContext;
+                if (!AudioContext) throw new Error("Tu navegador no soporta Web Audio API.");
+                
+                audioContext = new AudioContext();
+
+                // Intentar "despertar" el contexto si está suspendido (común en Chrome)
+                if (audioContext.state === 'suspended') {
+                    await audioContext.resume();
+                }
+
+                // 2. Solicitar Micrófono
+                statusText.innerText = "Solicitando permiso de micrófono...";
+                
+                // Verificación de API de medios
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    throw new Error("El navegador no permite acceso a medios. ¿Es un sitio seguro (HTTPS o localhost)?");
+                }
+
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+                // 3. Configuración DSP (Procesamiento de Señal)
+                statusText.innerText = "Configurando FFT...";
+                
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 4096;           // Alta resolución (2048 bins)
+                analyser.smoothingTimeConstant = 0.85; // Suavizado visual
+                
+                source = audioContext.createMediaStreamSource(stream);
+                source.connect(analyser); // Conectar micro -> analizador
+
+                // Buffer de datos
+                const bufferLength = analyser.frequencyBinCount;
+                dataArray = new Uint8Array(bufferLength);
+
+                // Éxito
+                startBtn.style.display = 'none';
+                statusText.innerText = `🟢 ACTIVO | SR: ${audioContext.sampleRate} Hz | FFT: 4096`;
+                statusText.className = "success-msg";
+                
+                // Iniciar Loop Gráfico
+                draw();
+
+            } catch (err) {
+                console.error(err);
+                // Mostrar error en pantalla para que el usuario sepa qué pasa
+                let msg = "ERROR DESCONOCIDO";
+                if (err.name === 'NotAllowedError') msg = "🚫 ACCESO DENEGADO: Has bloqueado el micrófono. Haz clic en el candado de la URL para permitirlo.";
+                else if (err.name === 'NotFoundError') msg = "🎤 NO DETECTADO: No se encontró ningún micrófono conectado.";
+                else msg = err.message;
+
+                statusText.innerHTML = "<b>FALLO:</b> " + msg;
+                statusText.className = "error-msg";
+            }
+        });
+
+        // --- MATEMÁTICAS LOGARÍTMICAS ---
+        
+        // Convierte posición X en pantalla a Frecuencia Hz
+        function xToFreq(x) {
+            const minFreq = 20;
+            const maxFreq = audioContext ? audioContext.sampleRate / 2 : 20000;
+            return minFreq * Math.pow(maxFreq / minFreq, x / WIDTH);
+        }
+
+        // Convierte Frecuencia Hz a posición X en pantalla
+        function freqToX(freq) {
+            const minFreq = 20;
+            const maxFreq = audioContext ? audioContext.sampleRate / 2 : 20000;
+            const logFreq = Math.log(freq / minFreq);
+            const logMax = Math.log(maxFreq / minFreq);
+            return (logFreq / logMax) * WIDTH;
+        }
+
+        function getAmplitudeAtFreq(freq) {
+            if (!dataArray) return 0;
+            const nyquist = audioContext.sampleRate / 2;
+            const index = Math.round(freq / nyquist * dataArray.length);
+            return index < dataArray.length ? dataArray[index] : 0;
+        }
+
+        // --- DIBUJADO EN CANVAS ---
+
+        function drawGrid() {
+            ctx.strokeStyle = '#333';
+            ctx.lineWidth = 1;
+            ctx.fillStyle = '#888';
+            ctx.font = '11px monospace';
+            ctx.textAlign = 'center';
+
+            gridFrequencies.forEach(freq => {
+                const x = freqToX(freq);
+                
+                // Línea vertical
+                ctx.beginPath();
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, HEIGHT);
+                ctx.stroke();
+
+                // Texto (ej: "1k")
+                let label = freq >= 1000 ? (freq/1000) + 'k' : freq;
+                ctx.fillText(label, x, HEIGHT - 10);
+            });
+        }
+
+        function draw() {
+            requestAnimationFrame(draw);
+            
+            // Obtener datos del audio
+            analyser.getByteFrequencyData(dataArray);
+
+            // 1. Limpiar pantalla
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+            // 2. Dibujar Grid (Fondo)
+            drawGrid();
+
+            // 3. Dibujar Espectro
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#00ffcc';
+            ctx.beginPath();
+
+            // Dibujar línea conectando puntos pixel a pixel
+            for (let x = 0; x < WIDTH; x++) {
+                const freq = xToFreq(x);
+                const value = getAmplitudeAtFreq(freq);
+                
+                // Escalar altura (invertir Y)
+                const y = HEIGHT - (value / 255 * HEIGHT);
+
+                if (x === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            }
+
+            ctx.stroke();
+
+            // 4. Crear relleno degradado
+            ctx.lineTo(WIDTH, HEIGHT);
+            ctx.lineTo(0, HEIGHT);
+            ctx.closePath();
+            
+            const gradient = ctx.createLinearGradient(0, 0, 0, HEIGHT);
+            gradient.addColorStop(0, 'rgba(0, 255, 204, 0.4)'); // Color neón arriba
+            gradient.addColorStop(1, 'rgba(0, 255, 204, 0.0)'); // Transparente abajo
+            
+            ctx.fillStyle = gradient;
+            ctx.fill();
+        }
+    </script>
+</body>
+</html>
